@@ -19,10 +19,12 @@ function harness() {
     focused: () => ({ pane: state.focus, tab: 'tab', cwd: null }),
     shared: key => state.shared[key], setShared: (key, value) => { state.shared[key] = value; },
     run: (command, args) => state.calls.push({ command, args }),
+    home: () => '/home/test',
+    exec: async (command, args, options) => { state.calls.push({ command, args, options }); return state.git ?? { code: 128, stdout: '', stderr: 'not a git repository' }; },
   };
   const source = fs.readFileSync(path.join(__dirname, '../mods/ide-files/main.js'), 'utf8')
     .replace(/^import .*;\n/gm, '').replace('export default class Files', 'class Files');
-  return { state, ...vm.runInNewContext(source + '\n({ location, openFile, DOWNLOAD });', sandbox) };
+  return { state, ...vm.runInNewContext(source + '\n({ location, openFile, relativePath, DOWNLOAD });', sandbox) };
 }
 
 test('an editor pane keeps the folder of the terminal focused before it', () => {
@@ -49,6 +51,27 @@ test('a file opened with no editor group splits a new group to the right', () =>
   const gid = state.shared['ide-editor.active'];
   assert.equal(state.calls.at(-1).command, 'pane.split');
   assert.equal(state.calls.at(-1).args.props.group, gid);
+});
+
+test('a relative path is relative to the file\'s git repo, asked on the file\'s machine', async () => {
+  const { state, relativePath } = harness();
+  state.git = { code: 0, stdout: '/srv/repo\n', stderr: '' };
+  assert.equal(await relativePath('/srv/repo/eval/share/report.html', 'box'), 'eval/share/report.html');
+  assert.equal(JSON.stringify(state.calls.at(-1).options), JSON.stringify({ cwd: '/srv/repo/eval/share', on: 'box' }));
+});
+
+test('outside a repo a relative path falls back to the space folder, then ~ or the absolute path', async () => {
+  const { relativePath } = harness();
+  assert.equal(await relativePath('/home/test/notes/todo.md', null), 'notes/todo.md');
+  assert.equal(await relativePath('/opt/x/y.txt', null), '/opt/x/y.txt');
+  // The space is on this computer, so its folder says nothing about a path on "box".
+  assert.equal(await relativePath('/home/test/notes/todo.md', 'box'), '/home/test/notes/todo.md');
+});
+
+test('a repo root that is only a name prefix does not count', async () => {
+  const { state, relativePath } = harness();
+  state.git = { code: 0, stdout: '/srv/repo\n', stderr: '' };
+  assert.equal(await relativePath('/srv/repo-other/a.md', 'box'), '/srv/repo-other/a.md');
 });
 
 // The download script, run for real by sh against temp folders. A fake `hc` on PATH stands in

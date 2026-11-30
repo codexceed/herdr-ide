@@ -2,7 +2,7 @@
 // editor group (mods/ide-editor): the current Herdr tab's most recently used one, else a new
 // group split to the right of the focused pane.
 // Right-clicking a file (here or on an editor tab) opens this mod as a popup menu
-// (props().fileMenu = { path, on }) to download it to this computer.
+// (props().fileMenu = { path, on }) to download it to this computer or copy its path.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, shared, setShared, run, home, props, openOverlay, closeOverlay, notify, pickFolder } from "herdr";
@@ -49,9 +49,21 @@ async function download(path, on, dir) {
   } catch (e) { fail(String(e?.message ?? e)); }
 }
 
-// ide-editor's tabs open the same popup with the same call.
+// ide-editor's tabs open the same popup with the same call (keep its height in sync).
 function openFileMenu(path, on) {
-  openOverlay({ mod: "ide-files", kind: "popup", width: 230, height: 108, props: { fileMenu: { path, on: on ?? null } } });
+  openOverlay({ mod: "ide-files", kind: "popup", width: 230, height: 170, props: { fileMenu: { path, on: on ?? null } } });
+}
+
+// Copy relative path: relative to the file's git repo, else to the space's folder (when the
+// space is on the file's machine), else the absolute path (with ~ for this computer's home).
+const under = (path, root) => root && path.startsWith(root.replace(/\/+$/, "") + "/") ? path.slice(root.replace(/\/+$/, "").length + 1) : null;
+async function relativePath(path, on) {
+  const dir = path.replace(/[\\/][^\\/]*$/, "") || "/";
+  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: dir, on }).catch(() => null);
+  const space = spaces().find(s => s.active);
+  return (top?.code === 0 ? under(path, top.stdout.trim()) : null)
+    ?? ((space?.machine ?? null) === (on ?? null) ? under(path, space?.folder) : null)
+    ?? (on ? path : tilde(path));
 }
 
 // A mod pane (an editor) has no folder: show the tab's last focused terminal's instead.
@@ -89,7 +101,11 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
-    if (props()?.fileMenu) return;
+    if (props()?.fileMenu) {
+      const { path, on } = props().fileMenu;
+      cx.spawn(async cx => { this.relative = await relativePath(path, on).catch(() => path); cx.notify(); });
+      return;
+    }
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
@@ -218,7 +234,7 @@ export default class Files extends View {
     const { path, on } = props().fileMenu, name = path.split(/[\\/]/).pop();
     const item = (id, icon, label, act) => h_flex().id(id).h(31).px(8).gap(9).rounded(7).items_center().cursor_pointer()
       .text_color(t.foreground).hover(el => el.bg(t.hover))
-      .on_click(() => { closeOverlay(props().overlay); act(); })
+      .on_click((_e, cx) => { act(cx); closeOverlay(props().overlay); })
       .child(svg(`mods/ide-files/${icon}.svg`).size(14).flex_none().text_color(t.muted))
       .child(div().flex_1().child(label));
     return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
@@ -227,6 +243,17 @@ export default class Files extends View {
       .child(item("file-download-to", "folder-down", "Download to…", async () => {
         const dir = await pickFolder({ prompt: "Download here" });
         if (dir) download(path, on, dir);
+      }))
+      .child(div().h(1).mx(4).my(4).bg(t.border))
+      .child(item("file-copy-relative", "copy", "Copy relative path", cx => {
+        // Clicked before git answered (a slow machine): fall back to the absolute path.
+        const text = this.relative ?? path;
+        cx.write_to_clipboard(text);
+        notify({ title: "Copied relative path", body: text, level: "success", timeout: 1500 });
+      }))
+      .child(item("file-copy-absolute", "copy", "Copy absolute path", cx => {
+        cx.write_to_clipboard(path);
+        notify({ title: "Copied absolute path", body: path, level: "success", timeout: 1500 });
       }));
   }
 
