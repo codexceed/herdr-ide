@@ -546,8 +546,8 @@ export default class EditorGroup extends View {
           .hover(s => s.text_color(t.foreground))
           .on_click((_e, cx) => { this.activate(); this.edit(x => { x.active = k; }); cx.notify(); })
           .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); this.closeTab(k); cx.notify(); })
-          // The Files panel's download menu (mods/ide-files fileMenu).
-          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "ide-files", kind: "popup", width: 230, height: 108, props: { fileMenu: { path: tab.path, on: tab.on ?? null } } }); })
+          // The Files panel's file menu: download, copy path (mods/ide-files fileMenu).
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "ide-files", kind: "popup", width: 230, height: 170, props: { fileMenu: { path: tab.path, on: tab.on ?? null } } }); })
           .child(svg(`mods/${MOD}/${g.preview.includes(k) ? "preview" : "file"}.svg`).size(13).flex_none().text_color(t.dim))
           .child(div().max_w(220).truncate().child(nameOf(tab.path)))
           .child(div().id(`eg-close-${i}`).p(3).rounded(4).flex_none().text_color(on ? t.muted : t.dim)
