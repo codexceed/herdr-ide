@@ -9,16 +9,23 @@ const inline = f => fs.readFileSync(path.join(__dirname, '../mods/ide-editor', f
 const SHEET = inline('sheet.js') + inline('find.js');
 
 function harness() {
-  const state = { groups: {}, active: null, group: 'a', focus: 'pane-a', read: 'original', calls: [], panes: ['pane-a', 'pane-b'] };
+  const state = { groups: {}, active: null, group: 'a', focus: 'pane-a', read: 'original', calls: [], panes: ['pane-a', 'pane-b'], shared: {}, out: '' };
   const element = new Proxy({}, { get: () => () => element });
   const sandbox = {
     View: class {}, div: () => element, svg: () => element, image: () => element,
     v_flex: () => element, h_flex: () => element,
-    Editor: { new: () => element }, TextView: {}, ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
-    EditorState: { new: () => ({ released: false, release() { this.released = true; } }) },
+    Editor: { new: () => element }, TextView: {},
+    ScrollHandle: { new: () => (state.scroll = { y: 0, vh: 500, ch: 5000, asked: [], scroll_to_item(i) { this.asked.push(i); },
+      offset() { return { x: 0, y: this.y }; }, viewport_size() { return { width: 600, height: this.vh }; }, content_size() { return { width: 600, height: this.ch }; } }) },
+    EditorState: { new: opts => (state.editor = { opts, released: false, value_: opts?.value, handlers: {},
+      release() { this.released = true; }, value() { return this.value_; }, on(ev, fn) { this.handlers[ev] = fn; return true; },
+      type(v, cx) { this.value_ = v; this.handlers.change?.({}, cx); } }) },
+    writeTextFile: async (...args) => { state.calls.push({ command: 'write', args }); if (state.writeFails) throw new Error('rejected'); return null; },
+    exec: async (cmd, args, opts) => { state.calls.push({ command: 'exec', args: [cmd, ...args], opts }); return { code: 0, stdout: state.out, stderr: '' }; },
+    notify: n => state.calls.push({ command: 'notify', args: n }), appHome: () => '/app',
     props: () => ({ group: state.group }),
-    shared: key => key.endsWith('groups') ? state.groups : state.active,
-    setShared: (key, value) => { if (key.endsWith('groups')) state.groups = value; else state.active = value; },
+    shared: key => key.endsWith('groups') ? state.groups : key.endsWith('.active') ? state.active : state.shared[key],
+    setShared: (key, value) => { if (key.endsWith('groups')) state.groups = value; else if (key.endsWith('.active')) state.active = value; else state.shared[key] = value; },
     focused: () => ({ pane: state.focus, tab: 'tab' }),
     panes: () => state.panes.map(pane => ({ pane, mod: 'ide-editor', tab: 'tab' })),
     run: (command, args) => state.calls.push({ command, args }),
@@ -27,14 +34,14 @@ function harness() {
   };
   const source = SHEET + fs.readFileSync(path.join(__dirname, '../mods/ide-editor/main.js'), 'utf8')
     .replace(/^import .*;\n/gm, '').replace('export default class EditorGroup', 'class EditorGroup');
-  const { EditorGroup: Group, mermaidError, parts, imagePath, IMG } = vm.runInNewContext(source + '\n({ EditorGroup, mermaidError, parts, imagePath, IMG });', sandbox);
+  const { EditorGroup: Group, mermaidError, parts, imagePath, IMG, SAVE } = vm.runInNewContext(source + '\n({ EditorGroup, mermaidError, parts, imagePath, IMG, SAVE });', sandbox);
   const context = { focus_handle: () => ({ focus() {}, is_focused: () => false }), spawn() {}, timer: { every() {} }, notify() {} };
   function attach(id) { state.group = id; const g = new Group(); g.init({}, context); return g; }
   function group(id, pane) {
     state.groups[id] = { tabs: [], preview: [], pane, tab: 'tab' };
     return attach(id);
   }
-  return { state, group, attach, context, mermaidError, parts, imagePath, IMG };
+  return { state, group, attach, context, mermaidError, parts, imagePath, IMG, SAVE };
 }
 
 test('restored background groups keep their own pane and split there after Files activation', () => {
@@ -151,7 +158,7 @@ function htmlGroup() {
     focused: () => ({ pane: 'pane-a', tab: 'tab' }), panes: () => [{ pane: 'pane-a', mod: 'ide-editor', tab: 'tab' }],
     run() {}, theme: () => ({}), settings: () => ({ dark: true }), home: () => '/h', appHome: () => '/app',
     exec: async (cmd, args) => { execs.push([cmd, ...args]); return cmd === 'sh' ? reply : { code: 0, stdout: '', stderr: '' }; },
-    writeTextFile: async (p, text) => { writes.push(p); if (state.disk && p in state.disk) throw new Error('exists'); if (state.full) throw new Error('No space left on device'); return null; },
+    writeTextFile: async (p, text) => { writes.push(p); (state.written ??= {})[p] = text; if (state.disk && p in state.disk) throw new Error('exists'); if (state.full) throw new Error('No space left on device'); return null; },
     readTextFile: async p => state.disk?.[p] ?? null,
     notify: n => { notes.push(n); return 'n'; },
   };
@@ -344,4 +351,190 @@ test('images are copied from this machine or through hc, then sized', () => {
   assert.throws(() => sh('', 'missing.png', { stdio: 'pipe' }));
   assert.deepEqual(fs.readdirSync(path.join(tmp, 'out')).filter(f => f.startsWith('.')), []); // no .part left behind
   fs.rmSync(tmp, { recursive: true });
+});
+
+// A loaded tab whose spawned work runs to completion on await.
+async function loaded(h, tab = { path: '/readme.md', on: null }) {
+  const g = h.group('a', 'pane-a');
+  let pending;
+  const cx = { spawn: fn => { pending = fn(cx); }, notify() {}, timer: { after() {} } };
+  g.load(tab, cx); await pending;
+  const k = `${tab.on ?? ''}:${tab.path}`;
+  return { g, cx, d: g.docs.get(k), k, settle: () => pending };
+}
+
+test('the source view is editable; edits become a draft, and typing back to the file clears it', async () => {
+  const h = harness();
+  const { d, cx } = await loaded(h);
+  assert.equal(h.state.editor.opts.readonly, false);
+  h.state.editor.type('edited', cx);
+  assert.equal(d.draft, 'edited');
+  h.state.editor.type('original', cx);
+  assert.equal(d.draft, null);
+});
+
+test('a truncated file stays read-only', async () => {
+  const h = harness(); h.state.read = 'x'.repeat(400001);
+  await loaded(h);
+  assert.equal(h.state.editor.opts.readonly, true);
+});
+
+test('save writes a local file only if it still holds what was read', async () => {
+  const h = harness();
+  const { g, d, cx, settle } = await loaded(h);
+  h.state.editor.type('edited', cx);
+  g.save({ path: '/readme.md', on: null }, cx); await settle();
+  const w = h.state.calls.find(c => c.command === 'write');
+  assert.deepEqual(w.args, ['/readme.md', 'edited', 'original']);
+  assert.equal(d.text, 'edited'); assert.equal(d.draft, null);
+});
+
+test('a rejected save keeps the draft and says why', async () => {
+  const h = harness();
+  const { g, d, cx, settle } = await loaded(h);
+  h.state.editor.type('edited', cx);
+  h.state.writeFails = true; h.state.read = 'someone else';
+  g.save({ path: '/readme.md', on: null }, cx); await settle();
+  assert.equal(d.draft, 'edited'); assert.equal(d.text, 'original');
+  assert.match(h.state.calls.find(c => c.command === 'notify').args.body, /changed on disk/);
+});
+
+test('save on another machine streams the text through hc', async () => {
+  const h = harness();
+  const tab = { path: '/srv/a.md', on: 'box' };
+  const { g, d, cx, settle } = await loaded(h, tab);
+  h.state.editor.type('edited', cx);
+  g.save(tab, cx); await settle();
+  const tmp = h.state.calls.find(c => c.command === 'write').args;
+  assert.equal(tmp[1], 'edited'); assert.equal(tmp[2], null);
+  const sh = h.state.calls.filter(c => c.command === 'exec').at(-1).args;
+  assert.deepEqual(sh.slice(3), ['save', 'box', '/srv/a.md', tmp[0]]);
+  assert.match(sh[2], /exec --on "\$1" -i/);
+  assert.equal(d.draft, null);
+});
+
+test('a file changed on disk under unsaved edits keeps the edits', async () => {
+  const h = harness();
+  const { g, d, cx, settle } = await loaded(h);
+  h.state.editor.type('edited', cx);
+  h.state.read = 'changed'; g.load({ path: '/readme.md', on: null }, cx); await settle();
+  assert.equal(d.draft, 'edited'); assert.equal(d.text, 'original'); assert.equal(d.stale, true);
+});
+
+test('closing a tab with unsaved edits warns first, then discards', async () => {
+  const h = harness();
+  const { g, cx, k } = await loaded(h);
+  h.state.groups.a.tabs = [{ path: '/readme.md', on: null }]; h.state.groups.a.active = k;
+  h.state.editor.type('edited', cx);
+  g.closeTab(k);
+  assert.equal(h.state.groups.a.tabs.length, 1);
+  assert.equal(h.state.calls.at(-1).args.level, 'warning');
+  g.closeTab(k);
+  assert.equal(h.state.groups.a.tabs.length, 0);
+});
+
+test('a preview keeps its place across tab switches and remounts', () => {
+  const h = harness();
+  const g = h.group('a', 'pane-a'), cx = { timer: { after() {} }, notify() {} }, sc = h.state.scroll;
+  // A at 1200, settled.
+  g.previewSpot(':/a.md', 10, cx); g.spots.get(':/a.md').until = 0;
+  sc.y = 1200; g.previewSpot(':/a.md', 10, cx);
+  // Switch to B: A's place is filed; B starts at the top (shared handle still reads 1200).
+  assert.ok(g.previewSpot(':/b.md', 4, cx), 'B is scrolled back to 0');
+  assert.equal(g.spots.get(':/a.md').y, 1200);
+  sc.y = 0; assert.equal(g.previewSpot(':/b.md', 4, cx), null);
+  g.spots.get(':/b.md').until = 0; g.previewSpot(':/b.md', 4, cx);
+  // Back to A: its page is still parsing (short), so wait; once tall, reveal the marker.
+  sc.ch = 600; sc.asked = [];
+  assert.equal(g.previewSpot(':/a.md', 10, cx), null);
+  sc.ch = 5000;
+  assert.ok(g.previewSpot(':/a.md', 10, cx));
+  assert.deepEqual(sc.asked, [10]);
+  // Focus loss remounts (gen bump): the place is kept, and the collapse is undone.
+  sc.y = 1200; g.spots.get(':/a.md').until = 0; g.previewSpot(':/a.md', 10, cx);
+  g.gen++; // that frame still reads the old layout
+  assert.equal(g.previewSpot(':/a.md', 10, cx), null);
+  sc.y = 0; // the remounted text laid out empty and the offset was clamped
+  assert.ok(g.previewSpot(':/a.md', 10, cx));
+  assert.equal(g.spots.get(':/a.md').y, 1200);
+});
+
+// The remote save script, run for real with an hc that runs the command here.
+test('a remote save through a symbolic link writes the file it points to and keeps the link', () => {
+  const { execFileSync } = require('node:child_process'), os = require('node:os');
+  const { SAVE } = harness();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-save-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'hc'), '#!/bin/sh\nshift 6\nexec "$@"\n', { mode: 0o755 }); // exec --on M -i --timeout N
+    const target = path.join(dir, 'real.md'), link = path.join(dir, 'link.md'), plain = path.join(dir, 'plain.md');
+    fs.writeFileSync(target, 'old', { mode: 0o640 }); fs.symlinkSync(target, link); fs.writeFileSync(plain, 'old', { mode: 0o600 });
+    const save = (file, text) => {
+      const tmp = path.join(dir, `tmp-${path.basename(file)}`); fs.writeFileSync(tmp, text);
+      execFileSync('sh', ['-c', SAVE, 'save', 'box', file, tmp], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+      assert.equal(fs.existsSync(tmp), false, 'local copy removed');
+    };
+    save(link, 'via link');
+    assert.ok(fs.lstatSync(link).isSymbolicLink(), 'still a link');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'via link');
+    assert.equal(fs.statSync(target).mode & 0o777, 0o640);
+    save(plain, 'direct');
+    assert.equal(fs.readFileSync(plain, 'utf8'), 'direct'); assert.equal(fs.statSync(plain).mode & 0o777, 0o600);
+    assert.deepEqual(fs.readdirSync(dir).filter(f => f.includes('herdr-save')), [], 'no temp files left');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a local save writes the file a link points to', async () => {
+  const h = harness();
+  const { g, cx, settle } = await loaded(h, { path: '/x/link.md', on: null });
+  h.state.editor.type('edited', cx); h.state.out = '/y/real.md';
+  g.save({ path: '/x/link.md', on: null }, cx); await settle();
+  assert.deepEqual(h.state.calls.find(c => c.command === 'write').args, ['/y/real.md', 'edited', 'original']);
+});
+
+test('undoing back to the old text while a save runs leaves the tab unsaved', async () => {
+  const h = harness();
+  const { g, d, cx, settle } = await loaded(h);
+  h.state.editor.type('edited', cx);
+  g.save({ path: '/readme.md', on: null }, cx);
+  h.state.editor.type('original', cx); // undo, before the write lands
+  await settle();
+  assert.equal(d.text, 'edited'); assert.equal(d.draft, 'original');
+});
+
+test('unsaved edits survive the file being deleted or turning binary', async () => {
+  for (const read of [null, 'bin\0ary', new Error('EACCES')]) {
+    const h = harness();
+    const { g, d, cx, settle } = await loaded(h);
+    const code = d.code;
+    h.state.editor.type('edited', cx);
+    h.state.read = read; g.load({ path: '/readme.md', on: null }, cx); await settle();
+    assert.equal(d.code, code); assert.equal(code.released, false, String(read));
+    assert.equal(d.draft, 'edited'); assert.equal(d.text, 'original'); assert.equal(d.stale, true);
+    assert.equal(d.error ?? null, null);
+  }
+});
+
+test('with the find bar open, the editor shares its unsaved text, and withdraws it once clean', async () => {
+  const h = harness();
+  const { g, cx, k } = await loaded(h);
+  h.state.groups.a.tabs = [{ path: '/readme.md', on: null }]; h.state.groups.a.active = k;
+  h.state.editor.type('edited', cx); g.render(cx);
+  assert.equal(h.state.shared['ide-editor.draft'], undefined, 'no find bar: nothing shared');
+  h.state.shared['ide-find'] = { 'pane-a': { query: 'x' } };
+  g.render(cx);
+  assert.deepEqual({ ...h.state.shared['ide-editor.draft']['pane-a'] }, { file: k, text: 'edited' });
+  h.state.editor.type('original', cx); g.render(cx);
+  assert.equal(h.state.shared['ide-editor.draft'], null);
+});
+
+test('a local HTML page with unsaved edits renders from a copy that keeps its relative links', async () => {
+  const { g, cx, state, execs, writes, settle } = htmlGroup(), tab = { path: '/x/site/c.html', on: null };
+  const draft = '<!doctype html><html><head><title>t</title></head><p>new';
+  g.docs.set(':/x/site/c.html', { text: '<p>old', draft });
+  g.width = 700; g.htmlPage(tab, draft, cx); await settle();
+  assert.match(writes[0], /^\/app\/data\/ide-html\/\w+\.html$/);
+  assert.equal(execs.find(e => e[0] === 'sh').at(-4), writes[0]);
+  assert.equal(state.written[writes[0]], '<!doctype html><html><head><base href="file:///x/site/"><title>t</title></head><p>new');
+  g.htmlPage(tab, '<p>old', cx); await settle();
+  assert.equal(execs.filter(e => e[0] === 'sh').at(-1).at(-4), '/x/site/c.html', 'saved text: the file itself');
 });

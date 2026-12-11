@@ -51,7 +51,8 @@ Left to right, the same frame as Herdr's `main` layout:
     a × on each tab), and on the right a preview/source toggle (markdown and HTML files only), an open-in-browser
     button (HTML files only) and a split button;
   - a 24px breadcrumb with the file's path (`~/…`);
-  - the file as a read-only code view with line numbers and syntax colors, or rendered
+  - the file as an editable code view with line numbers and syntax colors (read-only past
+    400,000 characters; ● on the tab while edits are unsaved), or rendered
     markdown (24px side padding, 14px text in the system UI font) with diagrams as centered
     images, or an HTML file as a picture of the page at the pane's full width.
   - a spreadsheet (`.xlsx`, `.xlsm`, `.gsheet`) as an Excel-style grid (`sheet.js`, data from
@@ -146,9 +147,18 @@ Left to right, the same frame as Herdr's `main` layout:
 - `ide-editor` (`focusable: true`): a pane mod. Its state is
   `shared("ide-editor.groups")[props().group]` = `{tabs: [{path, on}], active, preview,
   tab, open, used, pane}`; `props().seed` fills a brand-new group. Commands from
-  `nextCommand()`: `markdown`, `split`, `close` (acted on only by the group in
+  `nextCommand()`: `markdown`, `split`, `close`, `save` (acted on only by the group in
   `shared("ide-editor.active")`), `focus`. Uses `EditorState`/`Editor`,
-  `TextView.markdown`, `image()`, `readTextFile`, `writeTextFile`, `exec`. Mermaid: `sh -c` runs
+  `TextView.markdown`, `image()`, `readTextFile`, `writeTextFile`, `exec`. Save (⌘S):
+  `writeTextFile(path, edits, textAsRead)` for a local file; on another machine, a re-read
+  must still match, then `hc exec --on <machine> -i sh -c` streams the edits (from a temp
+  file in `data/ide-save/`) into a copy beside the file and renames it over. Both first
+  follow a symbolic link (`readlink -f`), so the save lands on its target and the link stays.
+  Unsaved edits outlive a file that changes on disk, vanishes or turns binary; a local
+  HTML preview of them renders from a copy in `data/ide-html/` with a `<base>` pointing at
+  the file's folder. A preview's
+  scroll offset is kept per tab and restored after each remount (tab switch, preview
+  toggle, focus loss) by revealing a viewport-tall invisible child at that offset. Mermaid: `sh -c` runs
   `mmdc -t dark|default -b transparent -s 2` into
   `~/.config/herdr-app/data/ide-mermaid/<hash>.png`, then `sips` for its size.
   Images: TextView draws none, so a line holding only `![alt](src)`, `<img>` or `<picture>`
@@ -209,7 +219,9 @@ Left to right, the same frame as Herdr's `main` layout:
   matches}}`, one entry per open bar; `matches` carries each line cut around the hit,
   which `ide-editor` draws as its list. Each load or close bumps a
   generation, so a read that finishes late is dropped; an editor bar reloads when the
-  editor's active file changes. Over a Markdown preview, `ide-editor` counts the hits and
+  editor's active file changes. While its bar is open, an editor with unsaved edits
+  shares them as `shared("ide-editor.draft")` = `{[pane]: {file, text}}`, and the bar
+  searches them in place of the file, going back to the file once they're saved or undone. Over a Markdown preview, `ide-editor` counts the hits and
   writes `shared("ide-find.preview")` = `{[pane]: {file, query, count}}`, which the bar
   shows and steps through; Esc on the page removes the pane's `ide-find` entry, and the
   bar closes once it sees it gone.

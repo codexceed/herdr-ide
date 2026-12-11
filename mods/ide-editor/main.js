@@ -5,7 +5,8 @@
 //   { tabs: [{ path, on }], active: key, preview: [key], tab, open, used, pane? }
 // The Files panel (mods/ide-files) adds tabs to the most recently used group of the
 // current Herdr tab, or splits a new group to the right.
-// Commands (keys.json): ide-editor.markdown (cmd-shift-v: markdown or HTML preview), .split (cmd-\), .close (cmd-w).
+// Commands (keys.json): ide-editor.markdown (cmd-shift-v: markdown or HTML preview), .split (cmd-\), .close (cmd-w),
+// .save (cmd-s: write the source view's edits back to the file, on its own machine).
 // Find (cmd-f) lives in the pane header (mods/ide-pane); this pane lists its matches.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, ScrollHandle } from "gpui-base";
@@ -16,6 +17,9 @@ import { blocks, blockGap, shown, hits } from "./find.js";
 const KEY = "ide-editor.groups", ACTIVE = "ide-editor.active", MOD = "ide-editor", FIND = "ide-find";
 // The preview's find count for the header's bar: { [pane]: { file, query, count } }.
 const HITS = "ide-find.preview";
+// Unsaved edits of the shown file while the header's find bar is open, so the bar searches them
+// and not the file on disk: { [pane]: { file, text } }.
+const DRAFT = "ide-editor.draft";
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const keyOf = t => `${t.on ?? ""}:${t.path}`;
 const nameOf = path => path.split(/[\\/]/).pop();
@@ -139,6 +143,16 @@ const SHOT = `m=$(command -v mmdc) || { echo "HTML preview needs @mermaid-js/mer
 pkg=$(dirname "$(dirname "$(readlink -f "$m")")")
 NODE_PATH="$pkg/node_modules:$(dirname "$(dirname "$pkg")")" exec node "$@"`;
 const pages = new Map(); // hash -> { state, path, w, h, cut, error }
+// An edited local page is rendered from a copy; a <base> first in its <head> (or after its
+// doctype) keeps its relative links pointing at the file's folder. A page with its own <base> keeps it.
+const withBase = (html, dir) => {
+  if (/<base\b/i.test(html)) return html;
+  const base = `<base href="file://${encodeURI(dir).replace(/[?#]/g, encodeURIComponent)}">`;
+  const at = html.match(/<head\b[^>]*>/i) ?? html.match(/^\s*<!doctype[^>]*>/i);
+  if (!at) return base + html;
+  const end = at.index + at[0].length;
+  return html.slice(0, end) + base + html.slice(end);
+};
 // The default browser, not whatever app owns .html (often an editor): on macOS the https handler.
 const BROWSER = `if [ "$(uname)" = Darwin ]; then
   b=$(python3 -c 'import os, plistlib
@@ -159,12 +173,33 @@ const SHEET = `if [ -n "$1" ]; then hc=$(command -v hc || echo "$HOME/.local/bin
 case "$5" in gsheet) exec python3 "$4" --gsheet "$f" "$3.export.xlsx";; *) exec python3 "$4" "$f";; esac`;
 const STAT = `stat -c '%s %Y' -- "$1" 2>/dev/null || stat -f '%z %m' -- "$1"`;
 
+// Saving renames a new copy over the file, which would replace a symbolic link with a plain file;
+// REAL names the file a link points to, so the save lands there and the link stays.
+const REAL = `f=$1; if [ -L "$f" ]; then f=$(readlink -f -- "$f") && [ -n "$f" ] || { echo "Cannot follow the link $1" >&2; exit 1; }; fi`;
+// Saving a file on another machine: the text goes to a local file first ($3), then through
+// hc's stdin into a temp copy beside the file (keeping its mode), renamed over it in one step.
+const SAVE_DIR = "data/ide-save";
+const SAVE = `hc=$(command -v hc || echo "$HOME/.local/bin/hc")
+"$hc" exec --on "$1" -i --timeout 120 sh -c '${REAL}; t="$f.herdr-save.$$"; cp -p -- "$f" "$t" 2>/dev/null; cat > "$t" || { rm -f "$t"; exit 1; }; mv -f -- "$t" "$f"' save "$2" < "$3"
+r=$?; rm -f "$3"; exit $r`;
+// Files longer than this open truncated, and so read-only.
+const MAX_EDIT = 400000;
+
+// The preview can't set a scroll offset, only reveal a child. To put the page back at y, it adds
+// a viewport-tall invisible child at y and reveals it: either edge lands the offset exactly on y.
+// A preview is remounted on every tab switch, preview toggle and focus loss (the gen bump), and
+// lays out empty until its text is parsed, which drops the offset; RESTORE_MS covers that.
+const RESTORE_MS = 1500;
+const spotsOf = new Map(); // group id -> its previews' places, kept if the pane's view is rebuilt
+
 export default class EditorGroup extends View {
   init(_props, cx) {
     this.gid = props()?.group ?? newId();
     this.docs = new Map(); // tab key -> { text, code, error, loading }
     this.handle = cx.focus_handle();
     this.mdScroll = ScrollHandle.new(); // the Markdown preview, scrolled to the current find hit
+    this.spots = spotsOf.get(this.gid) ?? new Map(); spotsOf.set(this.gid, this.spots); // tab key -> { y, until }: each preview's scroll offset, and a pending restore
+    this.mdKey = null; // the preview drawn last frame (tab key + gen), null when none was
     this.pane = this.group().pane;
     this.claimPane = false; // restored background groups must not claim global focus
     this.gen = 0; // bumped when this pane loses focus, to remount the preview's text
@@ -200,6 +235,7 @@ export default class EditorGroup extends View {
   }
 
   async close() {
+    this.shareDraft(null);
     for (const d of this.docs.values()) d.code?.release();
     const groups = all();
     if (groups[this.gid]) { groups[this.gid].open = false; setShared(KEY, groups); }
@@ -228,6 +264,7 @@ export default class EditorGroup extends View {
     if (c === "markdown" && tab && canPreview(tab.path)) this.togglePreview(g.active);
     else if (c === "close" && tab) this.closeTab(g.active);
     else if (c === "split" && tab) this.split(tab);
+    else if (c === "save" && tab) this.save(tab, cx);
   }
 
   togglePreview(k) {
@@ -235,6 +272,14 @@ export default class EditorGroup extends View {
   }
 
   closeTab(k) {
+    // Unsaved edits: the first close warns, a second one discards them.
+    const doc = this.docs.get(k);
+    if (doc?.draft != null && !doc.discard) {
+      doc.discard = true;
+      notify({ title: `Unsaved changes in ${nameOf(k)}`, body: "⌘S saves them; close again to discard", level: "warning" });
+      return;
+    }
+    this.spots.delete(k);
     this.docs.get(k)?.code?.release(); this.docs.delete(k);
     let empty = false;
     this.edit(g => {
@@ -263,6 +308,8 @@ export default class EditorGroup extends View {
     d.loading = true;
     if (isSheet(tab.path)) return this.loadSheet(tab, d, cx);
     const fail = message => {
+      // Unsaved edits outlive a file that vanished or went unreadable: keep them on screen.
+      if (d.draft != null) { d.stale = true; return; }
       d.code?.release();
       d.code = null; d.text = null; d.error = message;
     };
@@ -272,14 +319,25 @@ export default class EditorGroup extends View {
         if (text === null) { fail("This file is no longer available"); return; }
         if (text.includes("\0")) { fail("Binary file · no text preview"); return; }
         if (text === d.text) return;
+        // Changed on disk under unsaved edits: keep the edits; saving reports the conflict.
+        if (d.draft != null) { d.stale = true; return; }
         const t = theme(), ext = tab.path.includes(".") ? tab.path.split(".").pop() : "txt";
         d.code?.release();
         d.code = null;
-        d.text = text; d.error = null;
-        d.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
-          value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
+        d.text = text; d.error = null; d.stale = false;
+        const cut = text.length > MAX_EDIT;
+        d.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: cut,
+          value: cut ? text.slice(0, MAX_EDIT) + "\n… (file truncated)" : text,
           font_family: settings().font_family, font_size: 12,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+        // d.draft holds the edited text while it differs from the file (the preview shows it).
+        const code = d.code;
+        if (!cut) code.on("change", (_e, cx) => {
+          if (d.code !== code) return;
+          const v = code.value();
+          d.draft = v === d.text ? null : v; d.discard = false;
+          cx.notify();
+        });
       } catch { fail("Cannot open this file (binary, too large, or unreadable)"); }
       finally { d.loading = false; cx.notify(); }
     });
@@ -304,6 +362,51 @@ export default class EditorGroup extends View {
       } catch (e) { Object.assign(d, { book: null, error: `Cannot open this workbook: ${e.message ?? e}` }); }
       finally { d.loading = false; cx.notify(); }
     });
+  }
+
+  // ⌘S: writes the edits back, unless the file changed on disk since it was read.
+  save(tab, cx) {
+    const k = keyOf(tab), d = this.docs.get(k);
+    if (d?.draft == null || d.saving) return;
+    const text = d.draft, was = d.text;
+    d.saving = true;
+    cx.spawn(async cx => {
+      const fail = body => notify({ title: `Cannot save ${nameOf(tab.path)}`, body, level: "error" });
+      try {
+        if (!tab.on) {
+          const real = await exec("sh", ["-c", `${REAL}; printf '%s' "$f"`, "real", tab.path]);
+          if (real.code !== 0) throw new Error(real.stderr.trim() || `exit ${real.code}`);
+          await writeTextFile(real.stdout || tab.path, text, was);
+        } else {
+          if (await readTextFile(tab.path, { on: tab.on }) !== was) throw new Error("stale");
+          const dir = `${appHome()}/${SAVE_DIR}`, tmp = `${dir}/${newId()}.txt`;
+          const made = await exec("mkdir", ["-p", dir]);
+          if (made.code !== 0) throw new Error(made.stderr.trim() || `cannot create ${dir}`);
+          await writeTextFile(tmp, text, null);
+          const r = await exec("sh", ["-c", SAVE, "save", tab.on, tab.path, tmp], { timeout: 150000 });
+          if (r.code !== 0) throw new Error(r.stderr.trim() || `exit ${r.code}`);
+        }
+        // The buffer may have moved on (or been undone to the old text) while the write ran.
+        const now = d.code?.value() ?? d.draft;
+        d.text = text; d.stale = false; d.discard = false;
+        d.draft = now === text ? null : now;
+      } catch (e) {
+        const now = await readTextFile(tab.path, { on: tab.on }).catch(() => undefined);
+        fail(now !== undefined && now !== was
+          ? "It changed on disk since it was opened. Copy your edits, close the tab (twice) and reopen it."
+          : String(e.message ?? e));
+      } finally { d.saving = false; cx.notify(); }
+    });
+  }
+
+  // Publishes this pane's unsaved text for the find bar (null withdraws it); writes only on change.
+  shareDraft(next) {
+    if (!this.pane) return;
+    const all = shared(DRAFT) ?? {}, mine = all[this.pane];
+    if (mine?.file === next?.file && mine?.text === next?.text) return;
+    const copy = { ...all };
+    if (next) copy[this.pane] = next; else delete copy[this.pane];
+    setShared(DRAFT, Object.keys(copy).length ? copy : null);
   }
 
   // Arrow keys, Page Up/Down, Home and ⌘C on the shown sheet. True when it took the key.
@@ -407,7 +510,10 @@ export default class EditorGroup extends View {
       }
     }
     const spot = at >= 0 ? `${k}\n${query}\n${at}` : null;
-    if (spot && spot !== this.findSpot) this.mdScroll.scroll_to_item(found[at][0]);
+    if (spot && spot !== this.findSpot) {
+      this.mdScroll.scroll_to_item(found[at][0]);
+      this.jumped = true; // the find hit wins over a pending restore (previewSpot)
+    }
     this.findSpot = spot;
     return { found, at };
   }
@@ -447,6 +553,33 @@ export default class EditorGroup extends View {
     });
   }
 
+  // Keeps each preview's place across remounts (see RESTORE_MS). Tracks the offset while the
+  // preview is settled; after a remount, puts it back once the page is tall enough again.
+  // Returns the invisible child to reveal, or null. Every preview of the group shares mdScroll.
+  previewSpot(k, count, cx) {
+    const h = this.mdScroll, y = h.offset().y, key = `${k}\n${this.gen}`, now = Date.now();
+    if (this.mdKey !== key) {
+      // Last frame's layout is still the old preview's: file its offset before it's lost.
+      const prev = this.mdKey?.split("\n")[0], old = prev != null && this.spots.get(prev);
+      if (old && !(old.until > now)) old.y = y;
+      const s = this.spots.get(k) ?? { y: 0 };
+      s.until = now + RESTORE_MS;
+      this.spots.set(k, s);
+      this.mdKey = key;
+    }
+    const s = this.spots.get(k);
+    if (this.jumped) { this.jumped = false; s.until = 0; }
+    if (!(s.until > now)) { s.y = y; return null; }
+    if (!this.restoreTick) {
+      this.restoreTick = true;
+      cx.timer.after(50, cx => { this.restoreTick = false; cx.notify(); });
+    }
+    const vh = h.viewport_size().height;
+    if (Math.abs(y - s.y) <= 1 || !vh || h.content_size().height < s.y + vh - 1) return null;
+    h.scroll_to_item(count);
+    return div().absolute().top(s.y).left(0).w(1).h(vh);
+  }
+
   // One render at a time per group: dragging a split asks for many widths, and only the last
   // matters. Until the wanted render lands, the tab's last rendered page stands in, scaled.
   htmlPage(tab, text, cx) {
@@ -476,12 +609,15 @@ export default class EditorGroup extends View {
   }
 
   // A local path Chrome or a browser can open. A file on another machine is copied here first,
-  // so its relative links (CSS, images) don't load; a local one keeps them.
+  // so its relative links (CSS, images) don't load; a local one keeps them, and so do its unsaved
+  // edits, copied here with a <base> pointing back at the file's folder.
   async localFile(tab, text) {
     const dir = `${appHome()}/${HTML_DIR}`, made = await exec("mkdir", ["-p", dir]);
     if (made.code !== 0) throw new Error(made.stderr.trim() || `cannot create ${dir}`);
-    if (!tab.on) return tab.path;
-    const copy = `${dir}/${hash(`${tab.on}:${tab.path}\n${text}`)}.html`;
+    const draft = this.docs.get(keyOf(tab))?.draft;
+    if (!tab.on && (draft == null || text !== draft)) return tab.path;
+    if (!tab.on) text = withBase(text, tab.path.replace(/[^/]*$/, ""));
+    const copy = `${dir}/${hash(`${tab.on ?? ""}:${tab.path}\n${text}`)}.html`;
     // A write onto an existing file is refused; that's fine only if it already holds this text.
     await writeTextFile(copy, text, null).catch(async e => {
       if (await readTextFile(copy).catch(() => null) !== text) throw e;
@@ -550,6 +686,7 @@ export default class EditorGroup extends View {
           .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "ide-files", kind: "popup", width: 230, height: 170, props: { fileMenu: { path: tab.path, on: tab.on ?? null } } }); })
           .child(svg(`mods/${MOD}/${g.preview.includes(k) ? "preview" : "file"}.svg`).size(13).flex_none().text_color(t.dim))
           .child(div().max_w(220).truncate().child(nameOf(tab.path)))
+          .when(this.docs.get(k)?.draft != null, el => el.child(div().flex_none().text_color(t.accent).child("●")))
           .child(div().id(`eg-close-${i}`).p(3).rounded(4).flex_none().text_color(on ? t.muted : t.dim)
             .hover(s => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(k); cx.notify(); })
@@ -589,6 +726,9 @@ export default class EditorGroup extends View {
     if (tab && !d) this.load(tab, cx);
     const h = home(), rel = tab ? (tab.on ? `${tab.on}:` : "") + (tab.path.startsWith(h + "/") ? "~" + tab.path.slice(h.length) : tab.path) : "";
     const preview = k && g.preview.includes(k) && d?.text != null;
+    const page = d?.draft ?? d?.text; // the preview follows unsaved edits
+    this.shareDraft(this.pane && shared(FIND)?.[this.pane] && d?.draft != null ? { file: k, text: d.draft } : null);
+    if (!(preview && isMarkdown(tab.path))) this.mdKey = null;
 
     return v_flex().id("eg").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
@@ -622,11 +762,17 @@ export default class EditorGroup extends View {
         : preview && isHtml(tab.path)
           ? v_flex().id(`eg-html-${k}`).flex_1().min_h(0).overflow_y_scrollbar()
               .on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; cx.notify(); } })
-              .child(this.htmlView(tab, d.text, t, cx))
+              .child(this.htmlView(tab, page, t, cx))
         : preview
-          ? v_flex().id(`eg-md-${k}`).flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.mdScroll).px(24).py(16).text_size(14).font_family(PREVIEW_FONT)
-              .on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; cx.notify(); } })
-              .children(this.markdownView(k, tab, d.text, t, cx))
+          ? (() => {
+              const items = this.markdownView(k, tab, page, t, cx), marker = this.previewSpot(k, items.length, cx);
+              return v_flex().id(`eg-md-${k}`).flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.mdScroll).px(24).py(16).text_size(14).font_family(PREVIEW_FONT)
+                .on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; cx.notify(); } })
+                // Scrolling by hand ends a pending restore.
+                .on_scroll_wheel(() => { const s = this.spots.get(k); if (s) s.until = 0; })
+                .children(items)
+                .when(Boolean(marker), el => el.child(marker));
+            })()
           : d?.code ? Editor.new(d.code).flex_1().min_h(0)
           : div().p(12).text_color(t.dim).child(d?.error || "Loading file…"));
   }

@@ -76,6 +76,7 @@ The mods run local programs and read outside their folder:
 | Files side by side | ⌘\\ or the split button in an editor pane |
 | Download a file (also from an SSH machine) | Right-click it in **Files** or its editor tab: **Download** saves to `~/Downloads` (`name (1).ext` if taken), **Download to…** asks for a folder |
 | Close a file tab | × , middle-click, or ⌘W in the editor pane |
+| Edit a file | Type in the source view; ● on the tab marks unsaved edits, ⌘S saves (also over SSH). A file changed on disk since you opened it is never overwritten; closing a tab with edits warns once |
 | View a spreadsheet | Open an `.xlsx` / `.xlsm` (also over SSH): an Excel-style grid with the formula bar, frozen panes, merged cells, formats and colors, and sheet tabs along the bottom. Click a cell or use the arrows, Tab, Enter and Page Up/Down; ⌘C copies the cell. A Google Drive `.gsheet` shows the sheet if it's shared by link, else an **Open in Google Sheets** button |
 | Markdown or HTML preview ⇄ source | ⌘⇧V or the `</>` button |
 | Use an HTML page interactively | The ↗ button (HTML files): opens it in your default browser |
