@@ -51,7 +51,8 @@ Left to right, the same frame as Herdr's `main` layout:
     a × on each tab), and on the right a preview/source toggle (markdown and HTML files only), an open-in-browser
     button (HTML files only) and a split button;
   - a 24px breadcrumb with the file's path (`~/…`);
-  - the file as a read-only code view with line numbers and syntax colors, or rendered
+  - the file as an editable code view with line numbers and syntax colors (read-only past
+    400,000 characters; ● on the tab while edits are unsaved), or rendered
     markdown (24px side padding, 14px text in the system UI font) with diagrams as centered
     images, or an HTML file as a picture of the page at the pane's full width.
   - a spreadsheet (`.xlsx`, `.xlsm`, `.gsheet`) as an Excel-style grid (`sheet.js`, data from
@@ -146,9 +147,14 @@ Left to right, the same frame as Herdr's `main` layout:
 - `ide-editor` (`focusable: true`): a pane mod. Its state is
   `shared("ide-editor.groups")[props().group]` = `{tabs: [{path, on}], active, preview,
   tab, open, used, pane}`; `props().seed` fills a brand-new group. Commands from
-  `nextCommand()`: `markdown`, `split`, `close` (acted on only by the group in
+  `nextCommand()`: `markdown`, `split`, `close`, `save` (acted on only by the group in
   `shared("ide-editor.active")`), `focus`. Uses `EditorState`/`Editor`,
-  `TextView.markdown`, `image()`, `readTextFile`, `writeTextFile`, `exec`. Mermaid: `sh -c` runs
+  `TextView.markdown`, `image()`, `readTextFile`, `writeTextFile`, `exec`. Save (⌘S):
+  `writeTextFile(path, edits, textAsRead)` for a local file; on another machine, a re-read
+  must still match, then `hc exec --on <machine> -i sh -c` streams the edits (from a temp
+  file in `data/ide-save/`) into a copy beside the file and renames it over. A preview's
+  scroll offset is kept per tab and restored after each remount (tab switch, preview
+  toggle, focus loss) by revealing a viewport-tall invisible child at that offset. Mermaid: `sh -c` runs
   `mmdc -t dark|default -b transparent -s 2` into
   `~/.config/herdr-app/data/ide-mermaid/<hash>.png`, then `sips` for its size.
   Images: TextView draws none, so a line holding only `![alt](src)`, `<img>` or `<picture>`

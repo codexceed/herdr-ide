@@ -10,6 +10,7 @@
     "cmd-f": "terminal.search"
   },
   "mod:ide-editor": {
-    "cmd-w": "ide-editor.close"
+    "cmd-w": "ide-editor.close",
+    "cmd-s": "ide-editor.save"
   }
 }

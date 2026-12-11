@@ -14,8 +14,15 @@ function harness() {
   const sandbox = {
     View: class {}, div: () => element, svg: () => element, image: () => element,
     v_flex: () => element, h_flex: () => element,
-    Editor: { new: () => element }, TextView: {}, ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
-    EditorState: { new: () => ({ released: false, release() { this.released = true; } }) },
+    Editor: { new: () => element }, TextView: {},
+    ScrollHandle: { new: () => (state.scroll = { y: 0, vh: 500, ch: 5000, asked: [], scroll_to_item(i) { this.asked.push(i); },
+      offset() { return { x: 0, y: this.y }; }, viewport_size() { return { width: 600, height: this.vh }; }, content_size() { return { width: 600, height: this.ch }; } }) },
+    EditorState: { new: opts => (state.editor = { opts, released: false, value_: opts?.value, handlers: {},
+      release() { this.released = true; }, value() { return this.value_; }, on(ev, fn) { this.handlers[ev] = fn; return true; },
+      type(v, cx) { this.value_ = v; this.handlers.change?.({}, cx); } }) },
+    writeTextFile: async (...args) => { state.calls.push({ command: 'write', args }); if (state.writeFails) throw new Error('rejected'); return null; },
+    exec: async (cmd, args, opts) => { state.calls.push({ command: 'exec', args: [cmd, ...args], opts }); return { code: 0, stdout: '', stderr: '' }; },
+    notify: n => state.calls.push({ command: 'notify', args: n }), appHome: () => '/app',
     props: () => ({ group: state.group }),
     shared: key => key.endsWith('groups') ? state.groups : state.active,
     setShared: (key, value) => { if (key.endsWith('groups')) state.groups = value; else state.active = value; },
@@ -344,4 +351,110 @@ test('images are copied from this machine or through hc, then sized', () => {
   assert.throws(() => sh('', 'missing.png', { stdio: 'pipe' }));
   assert.deepEqual(fs.readdirSync(path.join(tmp, 'out')).filter(f => f.startsWith('.')), []); // no .part left behind
   fs.rmSync(tmp, { recursive: true });
+});
+
+// A loaded tab whose spawned work runs to completion on await.
+async function loaded(h, tab = { path: '/readme.md', on: null }) {
+  const g = h.group('a', 'pane-a');
+  let pending;
+  const cx = { spawn: fn => { pending = fn(cx); }, notify() {}, timer: { after() {} } };
+  g.load(tab, cx); await pending;
+  const k = `${tab.on ?? ''}:${tab.path}`;
+  return { g, cx, d: g.docs.get(k), k, settle: () => pending };
+}
+
+test('the source view is editable; edits become a draft, and typing back to the file clears it', async () => {
+  const h = harness();
+  const { d, cx } = await loaded(h);
+  assert.equal(h.state.editor.opts.readonly, false);
+  h.state.editor.type('edited', cx);
+  assert.equal(d.draft, 'edited');
+  h.state.editor.type('original', cx);
+  assert.equal(d.draft, null);
+});
+
+test('a truncated file stays read-only', async () => {
+  const h = harness(); h.state.read = 'x'.repeat(400001);
+  await loaded(h);
+  assert.equal(h.state.editor.opts.readonly, true);
+});
+
+test('save writes a local file only if it still holds what was read', async () => {
+  const h = harness();
+  const { g, d, cx, settle } = await loaded(h);
+  h.state.editor.type('edited', cx);
+  g.save({ path: '/readme.md', on: null }, cx); await settle();
+  const w = h.state.calls.find(c => c.command === 'write');
+  assert.deepEqual(w.args, ['/readme.md', 'edited', 'original']);
+  assert.equal(d.text, 'edited'); assert.equal(d.draft, null);
+});
+
+test('a rejected save keeps the draft and says why', async () => {
+  const h = harness();
+  const { g, d, cx, settle } = await loaded(h);
+  h.state.editor.type('edited', cx);
+  h.state.writeFails = true; h.state.read = 'someone else';
+  g.save({ path: '/readme.md', on: null }, cx); await settle();
+  assert.equal(d.draft, 'edited'); assert.equal(d.text, 'original');
+  assert.match(h.state.calls.find(c => c.command === 'notify').args.body, /changed on disk/);
+});
+
+test('save on another machine streams the text through hc', async () => {
+  const h = harness();
+  const tab = { path: '/srv/a.md', on: 'box' };
+  const { g, d, cx, settle } = await loaded(h, tab);
+  h.state.editor.type('edited', cx);
+  g.save(tab, cx); await settle();
+  const tmp = h.state.calls.find(c => c.command === 'write').args;
+  assert.equal(tmp[1], 'edited'); assert.equal(tmp[2], null);
+  const sh = h.state.calls.filter(c => c.command === 'exec').at(-1).args;
+  assert.deepEqual(sh.slice(3), ['save', 'box', '/srv/a.md', tmp[0]]);
+  assert.match(sh[2], /exec --on "\$1" -i/);
+  assert.equal(d.draft, null);
+});
+
+test('a file changed on disk under unsaved edits keeps the edits', async () => {
+  const h = harness();
+  const { g, d, cx, settle } = await loaded(h);
+  h.state.editor.type('edited', cx);
+  h.state.read = 'changed'; g.load({ path: '/readme.md', on: null }, cx); await settle();
+  assert.equal(d.draft, 'edited'); assert.equal(d.text, 'original'); assert.equal(d.stale, true);
+});
+
+test('closing a tab with unsaved edits warns first, then discards', async () => {
+  const h = harness();
+  const { g, cx, k } = await loaded(h);
+  h.state.groups.a.tabs = [{ path: '/readme.md', on: null }]; h.state.groups.a.active = k;
+  h.state.editor.type('edited', cx);
+  g.closeTab(k);
+  assert.equal(h.state.groups.a.tabs.length, 1);
+  assert.equal(h.state.calls.at(-1).args.level, 'warning');
+  g.closeTab(k);
+  assert.equal(h.state.groups.a.tabs.length, 0);
+});
+
+test('a preview keeps its place across tab switches and remounts', () => {
+  const h = harness();
+  const g = h.group('a', 'pane-a'), cx = { timer: { after() {} }, notify() {} }, sc = h.state.scroll;
+  // A at 1200, settled.
+  g.previewSpot(':/a.md', 10, cx); g.spots.get(':/a.md').until = 0;
+  sc.y = 1200; g.previewSpot(':/a.md', 10, cx);
+  // Switch to B: A's place is filed; B starts at the top (shared handle still reads 1200).
+  assert.ok(g.previewSpot(':/b.md', 4, cx), 'B is scrolled back to 0');
+  assert.equal(g.spots.get(':/a.md').y, 1200);
+  sc.y = 0; assert.equal(g.previewSpot(':/b.md', 4, cx), null);
+  g.spots.get(':/b.md').until = 0; g.previewSpot(':/b.md', 4, cx);
+  // Back to A: its page is still parsing (short), so wait; once tall, reveal the marker.
+  sc.ch = 600; sc.asked = [];
+  assert.equal(g.previewSpot(':/a.md', 10, cx), null);
+  sc.ch = 5000;
+  assert.ok(g.previewSpot(':/a.md', 10, cx));
+  assert.deepEqual(sc.asked, [10]);
+  // Focus loss remounts (gen bump): the place is kept, and the collapse is undone.
+  sc.y = 1200; g.spots.get(':/a.md').until = 0; g.previewSpot(':/a.md', 10, cx);
+  g.gen++; // that frame still reads the old layout
+  assert.equal(g.previewSpot(':/a.md', 10, cx), null);
+  sc.y = 0; // the remounted text laid out empty and the offset was clamped
+  assert.ok(g.previewSpot(':/a.md', 10, cx));
+  assert.equal(g.spots.get(':/a.md').y, 1200);
 });
