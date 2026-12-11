@@ -9,12 +9,13 @@
 // State: shared("ide-find") = { [pane]: { query, at, matches } } for each open editor bar;
 // matches are [{ n, parts: [before, hit, after] }], drawn by the editor.
 // shared("ide-find.preview") = { [pane]: { file, query, count } }, written by the editor.
+// shared("ide-editor.draft") = { [pane]: { file, text } }: unsaved edits, searched instead of the file.
 // Props from the app: { pane, terminal }.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, InputState, Input } from "gpui-base";
 import { panes, terminals, props, run, theme, home, readTextFile, shared, setShared, nextCommand, notify } from "herdr";
 
-const FIND = "ide-find", HITS = "ide-find.preview", SHOWN = 300, BEFORE = 40;
+const FIND = "ide-find", HITS = "ide-find.preview", DRAFT = "ide-editor.draft", SHOWN = 300, BEFORE = 40;
 const keyOf = t => `${t.on ?? ""}:${t.path}`;
 
 function icon(p, size, color) {
@@ -74,6 +75,7 @@ export default class Pane extends View {
     this.finding = false;
     this.lines = null;
     this.source = null; // the key of the editor file this.lines came from
+    this.buffer = null; // the editor's unsaved text this.lines came from, null when from disk
     this.gen = 0; // bumped by every load and close; a read that finishes later is dropped
     this.input = InputState.new({ placeholder: "Find" });
     this.input.on("change", (_e, cx) => { this.update({ query: this.input.value(), at: 0 }); cx.notify(); });
@@ -141,10 +143,24 @@ export default class Pane extends View {
     this.load(cx);
   }
 
-  // (Re)reads the editor's open file.
+  // The editor's unsaved text of the file this bar searches, or null when it has none.
+  draft() {
+    const d = shared(DRAFT)?.[props()?.pane];
+    return d && d.file === this.source ? d.text : null;
+  }
+
+  // Searches the editor's unsaved text; a read from disk still running is dropped.
+  useDraft(text) {
+    this.gen++;
+    this.buffer = text; this.lines = text.split("\n"); this.error = null;
+  }
+
+  // (Re)reads the editor's open file, or takes its unsaved edits.
   load(cx) {
     const tab = this.file(), gen = ++this.gen;
-    this.lines = null; this.error = null; this.source = tab ? keyOf(tab) : null;
+    this.lines = null; this.error = null; this.source = tab ? keyOf(tab) : null; this.buffer = null;
+    const draft = this.draft();
+    if (draft != null) { this.useDraft(draft); this.update({ at: 0 }); return; }
     this.update({ at: 0 });
     if (!tab) { this.error = "Nothing to search here"; return; }
     cx.spawn(async cx => {
@@ -161,7 +177,7 @@ export default class Pane extends View {
 
   close() {
     this.gen++;
-    this.finding = false; this.lines = null; this.source = null;
+    this.finding = false; this.lines = null; this.source = null; this.buffer = null;
     this.save(null);
     run("pane.focus", { pane: props()?.pane });
   }
@@ -255,6 +271,15 @@ export default class Pane extends View {
       // The editor switched files under an open bar: search the file it shows now.
       const tab = this.file();
       if ((tab ? keyOf(tab) : null) !== this.source) this.load(cx);
+      // Typing in the editor: search what it holds now. Saved or undone: back to the file.
+      else if (this.draft() !== this.buffer) {
+        if (this.draft() == null) this.load(cx);
+        else {
+          this.useDraft(this.draft());
+          const n = this.found().length;
+          this.update({ at: Math.min(this.state().at, Math.max(0, n - 1)) });
+        }
+      }
     }
     if (this.finding) return this.findBar(t, p);
     const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";

@@ -186,3 +186,23 @@ test('Esc on the page itself closes the bar: the editor drops the pane\'s search
   as('ed', () => h.render(cx));
   assert.equal(h.finding, true);
 });
+
+test('an editor bar searches the editor\'s unsaved text, and goes back to the file once it is clean', async () => {
+  const { state, cx, header, as, settle, type, editor } = headers();
+  editor('/a.md');
+  const h = header('ed');
+  as('ed', () => h.open(cx)); state.reads.shift().resolve('alpha'); await settle();
+  type(h, 'ed', 'beta');
+  assert.equal(as('ed', () => h.found().length), 0);
+  state.shared['ide-editor.draft'] = { ed: { file: ':/a.md', text: 'alpha\nbeta new' } };
+  as('ed', () => h.render(cx));
+  assert.equal(state.reads.length, 0, 'no read from disk');
+  assert.equal(state.shared['ide-find'].ed.matches[0].n, 2);
+  as('ed', () => h.copy(cx));
+  assert.equal(state.clip, 'beta new');
+  as('ed', () => h.open(cx));
+  assert.equal(state.reads.length, 0, 'opened over a draft: searches it');
+  state.shared['ide-editor.draft'] = null;
+  as('ed', () => h.render(cx));
+  assert.equal(state.reads.shift().what, '/a.md', 'clean again: reads the file');
+});

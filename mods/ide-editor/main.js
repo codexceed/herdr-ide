@@ -17,6 +17,9 @@ import { blocks, blockGap, shown, hits } from "./find.js";
 const KEY = "ide-editor.groups", ACTIVE = "ide-editor.active", MOD = "ide-editor", FIND = "ide-find";
 // The preview's find count for the header's bar: { [pane]: { file, query, count } }.
 const HITS = "ide-find.preview";
+// Unsaved edits of the shown file while the header's find bar is open, so the bar searches them
+// and not the file on disk: { [pane]: { file, text } }.
+const DRAFT = "ide-editor.draft";
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const keyOf = t => `${t.on ?? ""}:${t.path}`;
 const nameOf = path => path.split(/[\\/]/).pop();
@@ -140,6 +143,16 @@ const SHOT = `m=$(command -v mmdc) || { echo "HTML preview needs @mermaid-js/mer
 pkg=$(dirname "$(dirname "$(readlink -f "$m")")")
 NODE_PATH="$pkg/node_modules:$(dirname "$(dirname "$pkg")")" exec node "$@"`;
 const pages = new Map(); // hash -> { state, path, w, h, cut, error }
+// An edited local page is rendered from a copy; a <base> first in its <head> (or after its
+// doctype) keeps its relative links pointing at the file's folder. A page with its own <base> keeps it.
+const withBase = (html, dir) => {
+  if (/<base\b/i.test(html)) return html;
+  const base = `<base href="file://${encodeURI(dir).replace(/[?#]/g, encodeURIComponent)}">`;
+  const at = html.match(/<head\b[^>]*>/i) ?? html.match(/^\s*<!doctype[^>]*>/i);
+  if (!at) return base + html;
+  const end = at.index + at[0].length;
+  return html.slice(0, end) + base + html.slice(end);
+};
 // The default browser, not whatever app owns .html (often an editor): on macOS the https handler.
 const BROWSER = `if [ "$(uname)" = Darwin ]; then
   b=$(python3 -c 'import os, plistlib
@@ -160,11 +173,14 @@ const SHEET = `if [ -n "$1" ]; then hc=$(command -v hc || echo "$HOME/.local/bin
 case "$5" in gsheet) exec python3 "$4" --gsheet "$f" "$3.export.xlsx";; *) exec python3 "$4" "$f";; esac`;
 const STAT = `stat -c '%s %Y' -- "$1" 2>/dev/null || stat -f '%z %m' -- "$1"`;
 
+// Saving renames a new copy over the file, which would replace a symbolic link with a plain file;
+// REAL names the file a link points to, so the save lands there and the link stays.
+const REAL = `f=$1; if [ -L "$f" ]; then f=$(readlink -f -- "$f") && [ -n "$f" ] || { echo "Cannot follow the link $1" >&2; exit 1; }; fi`;
 // Saving a file on another machine: the text goes to a local file first ($3), then through
 // hc's stdin into a temp copy beside the file (keeping its mode), renamed over it in one step.
 const SAVE_DIR = "data/ide-save";
 const SAVE = `hc=$(command -v hc || echo "$HOME/.local/bin/hc")
-"$hc" exec --on "$1" -i --timeout 120 sh -c 't="$1.herdr-save.$$"; cp -p -- "$1" "$t" 2>/dev/null; cat > "$t" || { rm -f "$t"; exit 1; }; mv -f -- "$t" "$1"' save "$2" < "$3"
+"$hc" exec --on "$1" -i --timeout 120 sh -c '${REAL}; t="$f.herdr-save.$$"; cp -p -- "$f" "$t" 2>/dev/null; cat > "$t" || { rm -f "$t"; exit 1; }; mv -f -- "$t" "$f"' save "$2" < "$3"
 r=$?; rm -f "$3"; exit $r`;
 // Files longer than this open truncated, and so read-only.
 const MAX_EDIT = 400000;
@@ -219,6 +235,7 @@ export default class EditorGroup extends View {
   }
 
   async close() {
+    this.shareDraft(null);
     for (const d of this.docs.values()) d.code?.release();
     const groups = all();
     if (groups[this.gid]) { groups[this.gid].open = false; setShared(KEY, groups); }
@@ -291,6 +308,8 @@ export default class EditorGroup extends View {
     d.loading = true;
     if (isSheet(tab.path)) return this.loadSheet(tab, d, cx);
     const fail = message => {
+      // Unsaved edits outlive a file that vanished or went unreadable: keep them on screen.
+      if (d.draft != null) { d.stale = true; return; }
       d.code?.release();
       d.code = null; d.text = null; d.error = message;
     };
@@ -354,8 +373,11 @@ export default class EditorGroup extends View {
     cx.spawn(async cx => {
       const fail = body => notify({ title: `Cannot save ${nameOf(tab.path)}`, body, level: "error" });
       try {
-        if (!tab.on) await writeTextFile(tab.path, text, was);
-        else {
+        if (!tab.on) {
+          const real = await exec("sh", ["-c", `${REAL}; printf '%s' "$f"`, "real", tab.path]);
+          if (real.code !== 0) throw new Error(real.stderr.trim() || `exit ${real.code}`);
+          await writeTextFile(real.stdout || tab.path, text, was);
+        } else {
           if (await readTextFile(tab.path, { on: tab.on }) !== was) throw new Error("stale");
           const dir = `${appHome()}/${SAVE_DIR}`, tmp = `${dir}/${newId()}.txt`;
           const made = await exec("mkdir", ["-p", dir]);
@@ -364,8 +386,10 @@ export default class EditorGroup extends View {
           const r = await exec("sh", ["-c", SAVE, "save", tab.on, tab.path, tmp], { timeout: 150000 });
           if (r.code !== 0) throw new Error(r.stderr.trim() || `exit ${r.code}`);
         }
+        // The buffer may have moved on (or been undone to the old text) while the write ran.
+        const now = d.code?.value() ?? d.draft;
         d.text = text; d.stale = false; d.discard = false;
-        if (d.draft === text) d.draft = null;
+        d.draft = now === text ? null : now;
       } catch (e) {
         const now = await readTextFile(tab.path, { on: tab.on }).catch(() => undefined);
         fail(now !== undefined && now !== was
@@ -373,6 +397,16 @@ export default class EditorGroup extends View {
           : String(e.message ?? e));
       } finally { d.saving = false; cx.notify(); }
     });
+  }
+
+  // Publishes this pane's unsaved text for the find bar (null withdraws it); writes only on change.
+  shareDraft(next) {
+    if (!this.pane) return;
+    const all = shared(DRAFT) ?? {}, mine = all[this.pane];
+    if (mine?.file === next?.file && mine?.text === next?.text) return;
+    const copy = { ...all };
+    if (next) copy[this.pane] = next; else delete copy[this.pane];
+    setShared(DRAFT, Object.keys(copy).length ? copy : null);
   }
 
   // Arrow keys, Page Up/Down, Home and ⌘C on the shown sheet. True when it took the key.
@@ -575,12 +609,15 @@ export default class EditorGroup extends View {
   }
 
   // A local path Chrome or a browser can open. A file on another machine is copied here first,
-  // so its relative links (CSS, images) don't load; a local one keeps them.
+  // so its relative links (CSS, images) don't load; a local one keeps them, and so do its unsaved
+  // edits, copied here with a <base> pointing back at the file's folder.
   async localFile(tab, text) {
     const dir = `${appHome()}/${HTML_DIR}`, made = await exec("mkdir", ["-p", dir]);
     if (made.code !== 0) throw new Error(made.stderr.trim() || `cannot create ${dir}`);
-    if (!tab.on) return tab.path;
-    const copy = `${dir}/${hash(`${tab.on}:${tab.path}\n${text}`)}.html`;
+    const draft = this.docs.get(keyOf(tab))?.draft;
+    if (!tab.on && (draft == null || text !== draft)) return tab.path;
+    if (!tab.on) text = withBase(text, tab.path.replace(/[^/]*$/, ""));
+    const copy = `${dir}/${hash(`${tab.on ?? ""}:${tab.path}\n${text}`)}.html`;
     // A write onto an existing file is refused; that's fine only if it already holds this text.
     await writeTextFile(copy, text, null).catch(async e => {
       if (await readTextFile(copy).catch(() => null) !== text) throw e;
@@ -690,6 +727,7 @@ export default class EditorGroup extends View {
     const h = home(), rel = tab ? (tab.on ? `${tab.on}:` : "") + (tab.path.startsWith(h + "/") ? "~" + tab.path.slice(h.length) : tab.path) : "";
     const preview = k && g.preview.includes(k) && d?.text != null;
     const page = d?.draft ?? d?.text; // the preview follows unsaved edits
+    this.shareDraft(this.pane && shared(FIND)?.[this.pane] && d?.draft != null ? { file: k, text: d.draft } : null);
     if (!(preview && isMarkdown(tab.path))) this.mdKey = null;
 
     return v_flex().id("eg").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)

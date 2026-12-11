@@ -152,7 +152,11 @@ Left to right, the same frame as Herdr's `main` layout:
   `TextView.markdown`, `image()`, `readTextFile`, `writeTextFile`, `exec`. Save (⌘S):
   `writeTextFile(path, edits, textAsRead)` for a local file; on another machine, a re-read
   must still match, then `hc exec --on <machine> -i sh -c` streams the edits (from a temp
-  file in `data/ide-save/`) into a copy beside the file and renames it over. A preview's
+  file in `data/ide-save/`) into a copy beside the file and renames it over. Both first
+  follow a symbolic link (`readlink -f`), so the save lands on its target and the link stays.
+  Unsaved edits outlive a file that changes on disk, vanishes or turns binary; a local
+  HTML preview of them renders from a copy in `data/ide-html/` with a `<base>` pointing at
+  the file's folder. A preview's
   scroll offset is kept per tab and restored after each remount (tab switch, preview
   toggle, focus loss) by revealing a viewport-tall invisible child at that offset. Mermaid: `sh -c` runs
   `mmdc -t dark|default -b transparent -s 2` into
@@ -215,7 +219,9 @@ Left to right, the same frame as Herdr's `main` layout:
   matches}}`, one entry per open bar; `matches` carries each line cut around the hit,
   which `ide-editor` draws as its list. Each load or close bumps a
   generation, so a read that finishes late is dropped; an editor bar reloads when the
-  editor's active file changes. Over a Markdown preview, `ide-editor` counts the hits and
+  editor's active file changes. While its bar is open, an editor with unsaved edits
+  shares them as `shared("ide-editor.draft")` = `{[pane]: {file, text}}`, and the bar
+  searches them in place of the file, going back to the file once they're saved or undone. Over a Markdown preview, `ide-editor` counts the hits and
   writes `shared("ide-find.preview")` = `{[pane]: {file, query, count}}`, which the bar
   shows and steps through; Esc on the page removes the pane's `ide-find` entry, and the
   bar closes once it sees it gone.
